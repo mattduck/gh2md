@@ -1,4 +1,4 @@
-'''
+"""
 Test suite.
 
 Prerequisites:
@@ -10,7 +10,7 @@ $ export GITHUB_ACCESS_TOKEN=<token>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
 Run tests:
 
 $ pytest
-'''
+"""
 
 import datetime
 import os
@@ -137,6 +137,7 @@ def test_pr_and_issue_flags_dont_error():
     _run_once(["gh2md", "mattduck/gh2md", "--no-issues"])
     _run_once(["gh2md", "mattduck/gh2md", "--no-prs"])
 
+
 def test_invalid_repo_produces_error():
     repo_name = "https://github.com/mattduck/gh2md"
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -144,7 +145,49 @@ def test_invalid_repo_produces_error():
         with mock.patch.object(sys, "argv", test_args):
             with pytest.raises(Exception) as exc_info:
                 gh2md.main()
-            assert exc_info.value.args[0] == f"Repo name is not of the form owner/repo: {repo_name}"
+            assert (
+                exc_info.value.args[0]
+                == f"Repo name is not of the form owner/repo: {repo_name}"
+            )
+
+
+def test_fetch_and_decode_single_item_issue(gh):
+    repo = gh.fetch_and_decode_single_item("mattduck/gh2md", 1)
+    assert repo.full_name == "mattduck/gh2md"
+    assert repo.url == "https://github.com/mattduck/gh2md"
+    assert len(repo.issues) == 1
+    issue = repo.issues[0]
+    assert issue.number == 1
+    assert issue.pull_request is False
+
+
+def test_fetch_and_decode_single_item_nonexistent(gh):
+    with pytest.raises(ValueError, match="not found"):
+        gh.fetch_and_decode_single_item("mattduck/gh2md", 999999)
+
+
+def test_script_single_item_flag():
+    fd, path = tempfile.mkstemp()
+    test_args = ["gh2md", "mattduck/gh2md", path, "-n", "1"]
+    with mock.patch.object(sys, "argv", test_args):
+        gh2md.main()
+
+    assert os.path.exists(path)
+    with open(path) as f:
+        contents = f.read()
+        assert "mattduck/gh2md" in contents
+        assert "#1" in contents
+    os.remove(path)
+
+
+def test_script_single_item_with_multiple_files_flag():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        test_args = ["gh2md", "mattduck/gh2md", "--multiple-files", tmpdir, "-n", "1"]
+        with mock.patch.object(sys, "argv", test_args):
+            gh2md.main()
+        assert os.path.exists(tmpdir)
+        files = os.listdir(tmpdir)
+        assert len(files) == 1
 
 
 class TestGetEnvironmentEndpoint:
@@ -188,19 +231,25 @@ class TestGetEnvironmentEndpoint:
 
     def test_enterprise_url_preserves_path(self, monkeypatch):
         """Should preserve path for enterprise GitHub URLs"""
-        monkeypatch.setenv("GITHUB_API_URL", "https://github.enterprise.com/api/graphql")
+        monkeypatch.setenv(
+            "GITHUB_API_URL", "https://github.enterprise.com/api/graphql"
+        )
         result = gh2md.get_environment_endpoint()
         assert result == "https://github.enterprise.com/api/graphql"
 
     def test_enterprise_url_with_version_preserves_path(self, monkeypatch):
         """Should preserve versioned path for enterprise URLs"""
-        monkeypatch.setenv("GITHUB_API_URL", "https://github.enterprise.com/api/v4/graphql")
+        monkeypatch.setenv(
+            "GITHUB_API_URL", "https://github.enterprise.com/api/v4/graphql"
+        )
         result = gh2md.get_environment_endpoint()
         assert result == "https://github.enterprise.com/api/v4/graphql"
 
     def test_trailing_slash_removed_from_enterprise_url(self, monkeypatch):
         """Should strip trailing slash from enterprise URL"""
-        monkeypatch.setenv("GITHUB_API_URL", "https://github.enterprise.com/api/graphql/")
+        monkeypatch.setenv(
+            "GITHUB_API_URL", "https://github.enterprise.com/api/graphql/"
+        )
         result = gh2md.get_environment_endpoint()
         assert result == "https://github.enterprise.com/api/graphql"
 
