@@ -54,6 +54,7 @@ def test_processing_for_single_issue_produces_result():
         user_avatar_url="https://example.com/avatar",
         body="test body",
         comments=[],
+        review_comments=[],
         label_names=[],
         title="test title",
         url="https://example.com/issue",
@@ -65,6 +66,99 @@ def test_processing_for_single_issue_produces_result():
     assert issue.title in content
     assert issue.url in content
     assert issue.body in content
+
+
+def test_no_comments_flag():
+    with mock.patch.object(sys, "argv", ["gh2md", "owner/repo", "output.md", "--no-comments"]):
+        args = gh2md.parse_args(sys.argv[1:])
+    assert args.include_comments is False
+
+    with mock.patch.object(sys, "argv", ["gh2md", "owner/repo", "output.md"]):
+        args_default = gh2md.parse_args(sys.argv[1:])
+    assert args_default.include_comments is True
+
+
+def test_review_comment_formatting():
+    review_comment = gh2md.GithubReviewComment(
+        user_login="reviewer",
+        user_url="https://github.com/reviewer",
+        user_avatar_url="https://github.com/reviewer.png",
+        created_at=datetime.datetime(2024, 1, 15, 10, 30),
+        url="https://github.com/owner/repo/pull/1#discussion_r123",
+        body="Looks good here",
+        path="src/main.py",
+        original_line=42,
+        diff_hunk="@@ -40,6 +40,8 @@\n+new_code()",
+    )
+    issue = gh2md.GithubIssue(
+        pull_request=True,
+        created_at=datetime.datetime(2024, 1, 15, 9, 0),
+        number=1,
+        state="open",
+        user_login="author",
+        user_url="https://github.com/author",
+        user_avatar_url="https://github.com/author.png",
+        body="PR body",
+        comments=[],
+        review_comments=[review_comment],
+        label_names=[],
+        title="Test PR",
+        url="https://github.com/owner/repo/pull/1",
+    )
+    slug, content = gh2md.format_issue_to_markdown(issue)
+    assert "reviewer" in content
+    assert "src/main.py" in content
+    assert "line 42" in content
+    assert "Looks good here" in content
+    # Diff hunk is not shown by default
+    assert "```diff" not in content
+    assert "new_code()" not in content
+
+    # Diff hunk is shown with include_diff_hunk=True
+    _, content_with_hunk = gh2md.format_issue_to_markdown(issue, include_diff_hunk=True)
+    assert "```diff" in content_with_hunk
+    assert "new_code()" in content_with_hunk
+
+
+def test_no_comments_flag_excludes_all_comments():
+    comment = gh2md.GithubComment(
+        user_login="commenter",
+        user_url="https://github.com/commenter",
+        user_avatar_url="https://github.com/commenter.png",
+        created_at=datetime.datetime(2024, 1, 15, 11, 0),
+        url="https://github.com/owner/repo/issues/1#issuecomment-1",
+        body="Regular comment body",
+    )
+    review_comment = gh2md.GithubReviewComment(
+        user_login="reviewer",
+        user_url="https://github.com/reviewer",
+        user_avatar_url="https://github.com/reviewer.png",
+        created_at=datetime.datetime(2024, 1, 15, 10, 30),
+        url="https://github.com/owner/repo/pull/1#discussion_r123",
+        body="Review comment body",
+        path="src/main.py",
+        original_line=42,
+        diff_hunk="@@ -40,6 +40,8 @@\n+new_code()",
+    )
+    issue = gh2md.GithubIssue(
+        pull_request=True,
+        created_at=datetime.datetime(2024, 1, 15, 9, 0),
+        number=1,
+        state="open",
+        user_login="author",
+        user_url="https://github.com/author",
+        user_avatar_url="https://github.com/author.png",
+        body="PR body",
+        comments=[comment],
+        review_comments=[review_comment],
+        label_names=[],
+        title="Test PR",
+        url="https://github.com/owner/repo/pull/1",
+    )
+    slug, content = gh2md.format_issue_to_markdown(issue, include_comments=False)
+    assert "Regular comment body" not in content
+    assert "Review comment body" not in content
+    assert "src/main.py" not in content
 
 
 def test_script_from_entry_point_with_small_repo():

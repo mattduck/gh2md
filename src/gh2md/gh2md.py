@@ -67,6 +67,23 @@ class GithubComment:
 
 
 @dataclass
+class GithubReviewComment:
+    """
+    Represents an inline review comment on a PR diff.
+    """
+
+    user_login: str
+    user_url: str
+    user_avatar_url: str
+    created_at: datetime.datetime
+    url: str
+    body: str
+    path: str
+    original_line: Optional[int]
+    diff_hunk: str
+
+
+@dataclass
 class GithubIssue:
     """
     Represents an Issue or PR. The old Github API used to treat these as a
@@ -81,6 +98,7 @@ class GithubIssue:
     state: str
     body: str
     comments: List[GithubComment]
+    review_comments: List[GithubReviewComment]
     number: int
     label_names: List[str]
     title: str
@@ -158,6 +176,18 @@ def parse_args(args):
         help="Don't include closed issues in the export.",
         action="store_false",
         dest="include_closed_issues",
+    )
+    parser.add_argument(
+        "--no-comments",
+        help="Don't include comments (regular and review) in the export.",
+        action="store_false",
+        dest="include_comments",
+    )
+    parser.add_argument(
+        "--include-diff-hunk",
+        help="Include the diff hunk context in review comments.",
+        action="store_true",
+        dest="include_diff_hunk",
     )
     parser.add_argument(
         "--file-extension",
@@ -298,6 +328,45 @@ class GithubAPI:
                     }
                   }
                 }
+                reviews(first: 10) {
+                  totalCount
+                  pageInfo {
+                    endCursor
+                    hasNextPage
+                  }
+                  nodes {
+                    id
+                    body
+                    state
+                    createdAt
+                    url
+                    author {
+                      login
+                      url
+                      avatarUrl
+                    }
+                    comments(first: 10) {
+                      totalCount
+                      pageInfo {
+                        endCursor
+                        hasNextPage
+                      }
+                      nodes {
+                        body
+                        path
+                        originalLine
+                        createdAt
+                        url
+                        diffHunk
+                        author {
+                          login
+                          url
+                          avatarUrl
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -343,6 +412,95 @@ class GithubAPI:
                   body
                   createdAt
                   url
+                  author {
+                    login
+                    url
+                    avatarUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+    """
+
+    _NODE_REVIEW_QUERY = """
+        query($perPage: Int!, $id: ID!, $reviewCursor: String!) {
+          rateLimit {
+            limit
+            cost
+            remaining
+            resetAt
+          }
+          node(id: $id) {
+            ... on PullRequest {
+              reviews(first: $perPage, after: $reviewCursor) {
+                totalCount
+                pageInfo {
+                  endCursor
+                  hasNextPage
+                }
+                nodes {
+                  id
+                  body
+                  state
+                  createdAt
+                  url
+                  author {
+                    login
+                    url
+                    avatarUrl
+                  }
+                  comments(first: $perPage) {
+                    totalCount
+                    pageInfo {
+                      endCursor
+                      hasNextPage
+                    }
+                    nodes {
+                      body
+                      path
+                      originalLine
+                      createdAt
+                      url
+                      diffHunk
+                      author {
+                        login
+                        url
+                        avatarUrl
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+    """
+
+    _REVIEW_COMMENT_QUERY = """
+        query($perPage: Int!, $id: ID!, $commentCursor: String!) {
+          rateLimit {
+            limit
+            cost
+            remaining
+            resetAt
+          }
+          node(id: $id) {
+            ... on PullRequestReview {
+              comments(first: $perPage, after: $commentCursor) {
+                totalCount
+                pageInfo {
+                  endCursor
+                  hasNextPage
+                }
+                nodes {
+                  body
+                  path
+                  originalLine
+                  createdAt
+                  url
+                  diffHunk
                   author {
                     login
                     url
@@ -512,6 +670,7 @@ class GithubAPI:
             )
         if not was_interrupted:
             self._fetch_and_merge_comments(merged_pages)
+            self._fetch_and_merge_reviews(merged_pages)
         return merged_pages
 
     def _fetch_and_merge_comments(self, merged_pages: Dict[str, Any]) -> None:
@@ -565,6 +724,89 @@ class GithubAPI:
                 except (SystemExit, KeyboardInterrupt):
                     logger.warning("Interrupted, will convert retrieved data and exit")
                     break
+
+    def _fetch_and_merge_reviews(self, merged_pages: Dict[str, Any]) -> None:
+        """
+        For any PRs that have additional pages of reviews available, fetch
+        them and merge with the original data. Also handles pagination for
+        review comments within each review.
+        """
+        if not merged_pages.get("data"):
+            return
+
+        pr_nodes = merged_pages["data"]["repository"]["pullRequests"]["nodes"]
+
+        for original_node in pr_nodes:
+            if "reviews" not in original_node:
+                continue
+
+            # Paginate additional review pages
+            if original_node["reviews"]["pageInfo"]["hasNextPage"]:
+                has_page, review_cursor = (
+                    True,
+                    original_node["reviews"]["pageInfo"]["endCursor"],
+                )
+                while has_page:
+                    try:
+                        variables = {
+                            "id": original_node["id"],
+                            "perPage": self.per_page,
+                            "reviewCursor": review_cursor,
+                        }
+                        data, err = self._post(
+                            json={"query": self._NODE_REVIEW_QUERY, "variables": variables}
+                        )
+                        if err:
+                            break
+                        reviews = data["data"]["node"]["reviews"]
+                        if reviews["nodes"]:
+                            review_cursor = reviews["pageInfo"]["endCursor"]
+                            has_page = reviews["pageInfo"]["hasNextPage"]
+                        else:
+                            review_cursor, has_page = None, False
+
+                        logger.info(
+                            f"Fetched page for additional reviews. total_requests_made={self._total_pages_fetched}, review_count={reviews['totalCount']}, review_cursor={review_cursor}"
+                        )
+                        original_node["reviews"]["nodes"].extend(reviews["nodes"])
+                    except (SystemExit, KeyboardInterrupt):
+                        logger.warning("Interrupted, will convert retrieved data and exit")
+                        break
+
+            # Paginate review comments within each review
+            for review_node in original_node["reviews"]["nodes"]:
+                if not review_node.get("comments") or not review_node["comments"]["pageInfo"]["hasNextPage"]:
+                    continue
+                has_page, comment_cursor = (
+                    True,
+                    review_node["comments"]["pageInfo"]["endCursor"],
+                )
+                while has_page:
+                    try:
+                        variables = {
+                            "id": review_node["id"],
+                            "perPage": self.per_page,
+                            "commentCursor": comment_cursor,
+                        }
+                        data, err = self._post(
+                            json={"query": self._REVIEW_COMMENT_QUERY, "variables": variables}
+                        )
+                        if err:
+                            break
+                        comments = data["data"]["node"]["comments"]
+                        if comments["nodes"]:
+                            comment_cursor = comments["pageInfo"]["endCursor"]
+                            has_page = comments["pageInfo"]["hasNextPage"]
+                        else:
+                            comment_cursor, has_page = None, False
+
+                        logger.info(
+                            f"Fetched page for additional review comments. total_requests_made={self._total_pages_fetched}, review_comment_count={comments['totalCount']}, comment_cursor={comment_cursor}"
+                        )
+                        review_node["comments"]["nodes"].extend(comments["nodes"])
+                    except (SystemExit, KeyboardInterrupt):
+                        logger.warning("Interrupted, will convert retrieved data and exit")
+                        break
 
     def fetch_and_decode_repository(
         self,
@@ -647,6 +889,37 @@ class GithubAPI:
                 )
             except Exception:
                 logger.warning(f"Error parsing comment, skipping: {c}", exc_info=True)
+
+        review_comments = []
+        if is_pull_request and "reviews" in i:
+            for review in i["reviews"]["nodes"]:
+                for rc in review.get("comments", {}).get("nodes", []):
+                    try:
+                        review_comments.append(
+                            GithubReviewComment(
+                                created_at=dateutil_parse(rc["createdAt"]),
+                                body=rc["body"],
+                                user_login=rc["author"]["login"]
+                                if rc.get("author")
+                                else "(unknown)",
+                                user_url=rc["author"]["url"]
+                                if rc.get("author")
+                                else "(unknown)",
+                                user_avatar_url=rc["author"]["avatarUrl"]
+                                if rc.get("author")
+                                else "(unknown)",
+                                url=rc["url"],
+                                path=rc["path"],
+                                original_line=rc.get("originalLine"),
+                                diff_hunk=rc.get("diffHunk", ""),
+                            )
+                        )
+                    except Exception:
+                        logger.warning(
+                            f"Error parsing review comment, skipping: {rc}",
+                            exc_info=True,
+                        )
+
         return GithubIssue(
             pull_request=is_pull_request,
             user_login=i["author"]["login"] if i.get("author") else "(unknown)",
@@ -662,6 +935,7 @@ class GithubAPI:
             url=i["url"],
             label_names=[node["name"] for node in i["labels"]["nodes"]],
             comments=comments,
+            review_comments=review_comments,
         )
 
 
@@ -672,6 +946,8 @@ def export_issues_to_markdown_file(
     is_idempotent: bool,
     is_idempotent_paths: bool,
     file_extension: str = ".md",
+    include_comments: bool = True,
+    include_diff_hunk: bool = False,
 ) -> None:
     """
     Given a GithubRepo type contained already-fetched data, convert it to markdown.
@@ -679,7 +955,11 @@ def export_issues_to_markdown_file(
     formatted_issues = {}
     for issue in repo.issues:
         try:
-            slug, formatted_issue = format_issue_to_markdown(issue)
+            slug, formatted_issue = format_issue_to_markdown(
+                issue,
+                include_comments=include_comments,
+                include_diff_hunk=include_diff_hunk,
+            )
         except Exception:
             logger.info(
                 "Couldn't process issue due to exceptions, skipping", exc_info=True
@@ -741,17 +1021,20 @@ def export_issues_to_markdown_file(
     return None
 
 
-def format_issue_to_markdown(issue: GithubIssue) -> Tuple[str, str]:
+def format_issue_to_markdown(
+    issue: GithubIssue,
+    include_comments: bool = True,
+    include_diff_hunk: bool = False,
+) -> Tuple[str, str]:
     """
     Given a Github issue, return a formatted markdown block for the issue and
     its comments.
     """
     # Process the comments for this issue
     formatted_comments = ""
-    if issue.comments:
+    if include_comments and issue.comments:
         comments = []
         for comment in issue.comments:
-            # logger.info("Processing comment: {}".format(comment.url))
             this_comment = templates_markdown.COMMENT.format(
                 author=comment.user_login,
                 author_url=comment.user_url,
@@ -763,6 +1046,31 @@ def format_issue_to_markdown(issue: GithubIssue) -> Tuple[str, str]:
             comments.append(this_comment.rstrip())
 
         formatted_comments += "\n\n".join(comments)
+
+    # Process review comments for PRs
+    if include_comments and issue.review_comments:
+        review_parts = []
+        for rc in issue.review_comments:
+            line_str = str(rc.original_line) if rc.original_line else "?"
+            diff_hunk_formatted = ""
+            if include_diff_hunk and rc.diff_hunk:
+                diff_hunk_formatted = "```diff\n{}\n```".format(rc.diff_hunk)
+            this_review_comment = templates_markdown.REVIEW_COMMENT.format(
+                author=rc.user_login,
+                author_url=rc.user_url,
+                avatar_url=rc.user_avatar_url,
+                date=rc.created_at.strftime("%Y-%m-%d %H:%M"),
+                url=rc.url,
+                body=rc.body,
+                path=rc.path,
+                line=line_str,
+                diff_hunk_formatted=diff_hunk_formatted,
+            )
+            review_parts.append(this_review_comment.rstrip())
+
+        if formatted_comments and review_parts:
+            formatted_comments += "\n\n"
+        formatted_comments += "\n\n".join(review_parts)
 
     number = str(issue.number)
     if issue.pull_request:
@@ -908,6 +1216,8 @@ def main():
         is_idempotent=args.is_idempotent,
         is_idempotent_paths=args.is_idempotent_paths,
         file_extension=args.file_extension,
+        include_comments=args.include_comments,
+        include_diff_hunk=args.include_diff_hunk,
     )
     logger.info("Done.")
 
