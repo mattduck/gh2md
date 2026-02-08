@@ -43,8 +43,7 @@ scope.
 By default, all issues and pull requests will be fetched. You can disable these
 using the --no... flags, eg. --no-closed-prs, or --no-prs.
 """.format(
-    token=ENV_GITHUB_TOKEN,
-    api_url=ENV_GITHUB_API_URL
+    token=ENV_GITHUB_TOKEN, api_url=ENV_GITHUB_API_URL
 )
 
 logformat = "[%(asctime)s] [%(levelname)s] %(msg)s"
@@ -166,6 +165,14 @@ def parse_args(args):
         type=str,
         action="store",
         dest="file_extension",
+    )
+    parser.add_argument(
+        "-n",
+        "--number",
+        help="Only fetch a single issue or pull request by number.",
+        type=int,
+        default=None,
+        dest="single_item_number",
     )
     parser.add_argument(
         "--version", action="version", version="gh2md {}".format(__version__)
@@ -355,6 +362,103 @@ class GithubAPI:
         }
     """
 
+    _SINGLE_ITEM_QUERY = """
+        query(
+          $owner: String!
+          $repo: String!
+          $number: Int!
+          $perPage: Int!
+        ) {
+          rateLimit {
+            limit
+            cost
+            remaining
+            resetAt
+          }
+          repository(owner: $owner, name: $repo) {
+            nameWithOwner
+            url
+            issueOrPullRequest(number: $number) {
+              __typename
+              ... on Issue {
+                id
+                number
+                url
+                title
+                body
+                state
+                createdAt
+                author {
+                  login
+                  url
+                  avatarUrl
+                }
+                labels(first: $perPage) {
+                  nodes {
+                    name
+                    url
+                  }
+                }
+                comments(first: $perPage) {
+                  totalCount
+                  pageInfo {
+                    endCursor
+                    hasNextPage
+                  }
+                  nodes {
+                    body
+                    createdAt
+                    url
+                    author {
+                      login
+                      url
+                      avatarUrl
+                    }
+                  }
+                }
+              }
+              ... on PullRequest {
+                id
+                number
+                url
+                title
+                body
+                state
+                createdAt
+                author {
+                  login
+                  url
+                  avatarUrl
+                }
+                labels(first: $perPage) {
+                  nodes {
+                    name
+                    url
+                  }
+                }
+                comments(first: $perPage) {
+                  totalCount
+                  pageInfo {
+                    endCursor
+                    hasNextPage
+                  }
+                  nodes {
+                    body
+                    createdAt
+                    url
+                    author {
+                      login
+                      url
+                      avatarUrl
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+    """
+
     def __post_init__(self):
         self._session = None  # Requests session
         self._total_pages_fetched = 0
@@ -394,7 +498,9 @@ class GithubAPI:
                 err = False
                 self._total_pages_fetched += 1
                 break
-            except Exception:  # Could catch cases that aren't retryable, but I don't think it's too annoying
+            except (
+                Exception
+            ):  # Could catch cases that aren't retryable, but I don't think it's too annoying
                 err = True
                 logger.warning(
                     f"Exception response from request attempt {attempt}", exc_info=True
@@ -514,6 +620,79 @@ class GithubAPI:
             self._fetch_and_merge_comments(merged_pages)
         return merged_pages
 
+    def _fetch_single_item(self, owner: str, repo: str, number: int) -> Dict[str, Any]:
+        """
+        Fetch a single issue or pull request by number using issueOrPullRequest.
+        """
+        variables = {
+            "owner": owner,
+            "repo": repo,
+            "number": number,
+            "perPage": self.per_page,
+        }
+        data, err = self._post(
+            json={"query": self._SINGLE_ITEM_QUERY, "variables": variables}
+        )
+        node = data.get("data", {}).get("repository", {}).get("issueOrPullRequest")
+        if node is None:
+            raise ValueError(
+                f"Issue or pull request #{number} not found in {owner}/{repo}"
+            )
+        if err:
+            raise RuntimeError(f"Failed to fetch item #{number} from {owner}/{repo}")
+        return data
+
+    def fetch_and_decode_single_item(self, repo_name: str, number: int) -> GithubRepo:
+        """
+        Fetch a single issue or PR by number and return it as a GithubRepo.
+        """
+        logger.info(f"Initiating fetch for single item #{number} in repo: {repo_name}")
+        if repo_name.count("/") != 1:
+            raise ValueError(f"Repo name is not of the form owner/repo: {repo_name}")
+        owner, repo = repo_name.split("/")
+        response = self._fetch_single_item(owner, repo, number)
+
+        repo_data = response["data"]["repository"]
+        node = repo_data["issueOrPullRequest"]
+        is_pull_request = node["__typename"] == "PullRequest"
+
+        # Handle comment pagination on this single node
+        if node["comments"]["pageInfo"]["hasNextPage"]:
+            has_page = True
+            comment_cursor = node["comments"]["pageInfo"]["endCursor"]
+            while has_page:
+                try:
+                    variables = {
+                        "id": node["id"],
+                        "perPage": self.per_page,
+                        "commentCursor": comment_cursor,
+                    }
+                    data, err = self._post(
+                        json={"query": self._NODE_COMMENT_QUERY, "variables": variables}
+                    )
+                    if err:
+                        break
+                    comments = data["data"]["node"]["comments"]
+                    if comments["nodes"]:
+                        comment_cursor = comments["pageInfo"]["endCursor"]
+                        has_page = comments["pageInfo"]["hasNextPage"]
+                    else:
+                        comment_cursor, has_page = None, False
+                    logger.info(
+                        f"Fetched page for additional comments. total_requests_made={self._total_pages_fetched}, issue_comment_count={comments['totalCount']}, comment_cusor={comment_cursor}"
+                    )
+                    node["comments"]["nodes"].extend(comments["nodes"])
+                except (SystemExit, KeyboardInterrupt):
+                    logger.warning("Interrupted, will convert retrieved data and exit")
+                    break
+
+        issue = self._parse_issue_or_pull_request(node, is_pull_request=is_pull_request)
+        return GithubRepo(
+            full_name=repo_data["nameWithOwner"],
+            url=repo_data["url"],
+            issues=[issue],
+        )
+
     def _fetch_and_merge_comments(self, merged_pages: Dict[str, Any]) -> None:
         """
         For any issues/PRs that are found to have an additional page of comments
@@ -579,9 +758,7 @@ class GithubAPI:
         """
         logger.info(f"Initiating fetch for repo: {repo_name}")
         if repo_name.count("/") != 1:
-            raise ValueError(
-                f"Repo name is not of the form owner/repo: {repo_name}"
-            )
+            raise ValueError(f"Repo name is not of the form owner/repo: {repo_name}")
         owner, repo = repo_name.split("/")
         response = self._fetch_repo(
             owner=owner,
@@ -635,13 +812,13 @@ class GithubAPI:
                     GithubComment(
                         created_at=dateutil_parse(c["createdAt"]),
                         body=c["body"],
-                        user_login=c["author"]["login"]
-                        if c.get("author")
-                        else "(unknown)",
+                        user_login=(
+                            c["author"]["login"] if c.get("author") else "(unknown)"
+                        ),
                         user_url=c["author"]["url"] if c.get("author") else "(unknown)",
-                        user_avatar_url=c["author"]["avatarUrl"]
-                        if c.get("author")
-                        else "(unknown)",
+                        user_avatar_url=(
+                            c["author"]["avatarUrl"] if c.get("author") else "(unknown)"
+                        ),
                         url=c["url"],
                     )
                 )
@@ -651,9 +828,9 @@ class GithubAPI:
             pull_request=is_pull_request,
             user_login=i["author"]["login"] if i.get("author") else "(unknown)",
             user_url=i["author"]["url"] if i.get("author") else "(unknown)",
-            user_avatar_url=i["author"]["avatarUrl"]
-            if i.get("author")
-            else "(unknown)",
+            user_avatar_url=(
+                i["author"]["avatarUrl"] if i.get("author") else "(unknown)"
+            ),
             state=i["state"].lower(),
             body=i["body"],
             number=i["number"],
@@ -715,7 +892,7 @@ def export_issues_to_markdown_file(
             issue_filename = f"{issue_slug}{file_extension}"
             if is_idempotent_paths:
                 issue_number = int(issue_slug.split(".")[1])
-                issue_slugtype = issue_slug.split(".")[2] # "issue" or "pr"
+                issue_slugtype = issue_slug.split(".")[2]  # "issue" or "pr"
                 # use same dirs as github.com
                 if issue_slugtype == "issue":
                     issue_dir = "issues"
@@ -835,12 +1012,16 @@ def get_environment_endpoint() -> str:
         try:
             parsed = urlparse(endpoint)
         except Exception as e:
-            logger.error(f"Invalid URL provided in {ENV_GITHUB_API_URL}: {endpoint}. Error: {e}")
+            logger.error(
+                f"Invalid URL provided in {ENV_GITHUB_API_URL}: {endpoint}. Error: {e}"
+            )
             sys.exit(1)
 
         # Validate that we have a valid URL with scheme and netloc
         if not parsed.scheme or not parsed.netloc:
-            logger.error(f"Invalid URL provided in {ENV_GITHUB_API_URL}: {endpoint}. Must include scheme and domain.")
+            logger.error(
+                f"Invalid URL provided in {ENV_GITHUB_API_URL}: {endpoint}. Must include scheme and domain."
+            )
             sys.exit(1)
 
         path = parsed.path
@@ -853,7 +1034,16 @@ def get_environment_endpoint() -> str:
         path = path.rstrip("/")
 
         # Reconstruct the URL
-        endpoint = urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, parsed.fragment))
+        endpoint = urlunparse(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                path,
+                parsed.params,
+                parsed.query,
+                parsed.fragment,
+            )
+        )
 
     return endpoint
 
@@ -873,13 +1063,16 @@ def main():
             os.makedirs(args.output_path, exist_ok=True)
 
     gh = GithubAPI(token=get_environment_token())
-    repo = gh.fetch_and_decode_repository(
-        args.repo,
-        include_closed_prs=args.include_closed_prs,
-        include_closed_issues=args.include_closed_issues,
-        include_prs=args.include_prs,
-        include_issues=args.include_issues,
-    )
+    if args.single_item_number:
+        repo = gh.fetch_and_decode_single_item(args.repo, args.single_item_number)
+    else:
+        repo = gh.fetch_and_decode_repository(
+            args.repo,
+            include_closed_prs=args.include_closed_prs,
+            include_closed_issues=args.include_closed_issues,
+            include_prs=args.include_prs,
+            include_issues=args.include_issues,
+        )
 
     # Log issue counts
     logger.info(f"Retrieved issues for repo: {repo.full_name}")
