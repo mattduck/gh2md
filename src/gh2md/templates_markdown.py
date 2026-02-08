@@ -20,6 +20,13 @@ COMMENT = r"""#### <img src="{avatar_url}" width="50">[{author}]({author_url}) c
 {body}
 """
 
+REVIEW_COMMENT = r"""#### <img src="{avatar_url}" width="50">[{author}]({author_url}) commented on [{path} (line {line})]({url}) at [{date}]({url}):
+
+{diff_hunk_formatted}
+
+{body}
+"""
+
 ISSUE_FILE_FOOTNOTE = r"""
 
 [Export of Github issue for [{repo_name}]({repo_url}).{datestring}]
