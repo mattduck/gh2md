@@ -52,6 +52,28 @@ logging.basicConfig(level=logging.INFO, format=logformat)
 logger = logging.getLogger(__name__)
 
 
+def parse_label_group(value: str) -> Tuple[str, ...]:
+    label_group = tuple(
+        label.strip().lower()
+        for label in value.split(",")
+        if label.strip()
+    )
+    if not label_group:
+        raise argparse.ArgumentTypeError("--label-group requires at least one label")
+    return label_group
+
+
+def issue_matches_label_groups(issue: "GithubIssue", label_groups: List[Tuple[str, ...]]) -> bool:
+    if not label_groups:
+        return True
+
+    issue_label_names = {label_name.lower() for label_name in issue.label_names}
+    return any(
+        all(label_name in issue_label_names for label_name in label_group)
+        for label_group in label_groups
+    )
+
+
 @dataclass
 class GithubComment:
     """
@@ -168,9 +190,18 @@ def parse_args(args):
         dest="file_extension",
     )
     parser.add_argument(
+        "--label-group",
+        help="Only export issues or pull requests matching all labels in this comma-separated group. May be specified multiple times to match any group.",
+        type=parse_label_group,
+        action="append",
+        default=[],
+        dest="label_groups",
+        metavar="LABEL[,LABEL...]",
+    )
+    parser.add_argument(
         "--version", action="version", version="gh2md {}".format(__version__)
     )
-    return parser.parse_args()
+    return parser.parse_args(args)
 
 
 @dataclass
@@ -715,7 +746,7 @@ def export_issues_to_markdown_file(
             issue_filename = f"{issue_slug}{file_extension}"
             if is_idempotent_paths:
                 issue_number = int(issue_slug.split(".")[1])
-                issue_slugtype = issue_slug.split(".")[2] # "issue" or "pr"
+                issue_slugtype = issue_slug.split(".")[2]  # "issue" or "pr"
                 # use same dirs as github.com
                 if issue_slugtype == "issue":
                     issue_dir = "issues"
@@ -879,6 +910,15 @@ def main():
         include_closed_issues=args.include_closed_issues,
         include_prs=args.include_prs,
         include_issues=args.include_issues,
+    )
+    repo = GithubRepo(
+        full_name=repo.full_name,
+        url=repo.url,
+        issues=[
+            issue
+            for issue in repo.issues
+            if issue_matches_label_groups(issue, args.label_groups)
+        ],
     )
 
     # Log issue counts
