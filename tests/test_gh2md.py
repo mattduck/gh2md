@@ -137,6 +137,124 @@ def test_pr_and_issue_flags_dont_error():
     _run_once(["gh2md", "mattduck/gh2md", "--no-issues"])
     _run_once(["gh2md", "mattduck/gh2md", "--no-prs"])
 
+
+def test_parse_args_label_groups():
+    args = gh2md.parse_args(
+        [
+            "owner/repo",
+            "output.md",
+            "--label-group",
+            "bug, help wanted",
+            "--label-group",
+            "Docs",
+        ]
+    )
+
+    assert args.label_groups == [("bug", "help wanted"), ("docs",)]
+
+
+def test_issue_matches_label_groups():
+    issue = gh2md.GithubIssue(
+        pull_request=False,
+        created_at=datetime.datetime.now(),
+        number=5,
+        state="closed",
+        user_login="mattduck",
+        user_url="https://example.com",
+        user_avatar_url="https://example.com/avatar",
+        body="test body",
+        comments=[],
+        label_names=["Bug", "help wanted", "v1.0"],
+        title="test title",
+        url="https://example.com/issue",
+    )
+
+    assert gh2md.issue_matches_label_groups(issue, [])
+    assert gh2md.issue_matches_label_groups(issue, [("bug", "help wanted")])
+    assert gh2md.issue_matches_label_groups(issue, [("docs",), ("bug", "v1.0")])
+    assert not gh2md.issue_matches_label_groups(issue, [("bug", "v2.0"), ("docs",)])
+
+
+def test_main_filters_label_groups(monkeypatch):
+    issues = [
+        gh2md.GithubIssue(
+            pull_request=False,
+            created_at=datetime.datetime.now(),
+            number=1,
+            state="open",
+            user_login="mattduck",
+            user_url="https://example.com",
+            user_avatar_url="https://example.com/avatar",
+            body="first body",
+            comments=[],
+            label_names=["bug", "v1.0"],
+            title="first title",
+            url="https://example.com/issue/1",
+        ),
+        gh2md.GithubIssue(
+            pull_request=False,
+            created_at=datetime.datetime.now(),
+            number=2,
+            state="open",
+            user_login="mattduck",
+            user_url="https://example.com",
+            user_avatar_url="https://example.com/avatar",
+            body="second body",
+            comments=[],
+            label_names=["Help Wanted"],
+            title="second title",
+            url="https://example.com/issue/2",
+        ),
+        gh2md.GithubIssue(
+            pull_request=False,
+            created_at=datetime.datetime.now(),
+            number=3,
+            state="open",
+            user_login="mattduck",
+            user_url="https://example.com",
+            user_avatar_url="https://example.com/avatar",
+            body="third body",
+            comments=[],
+            label_names=["bug", "v2.0"],
+            title="third title",
+            url="https://example.com/issue/3",
+        ),
+    ]
+    captured = {}
+
+    class FakeGithubAPI:
+        def __init__(self, token):
+            pass
+
+        def fetch_and_decode_repository(self, *args, **kwargs):
+            return gh2md.GithubRepo(
+                full_name="owner/repo",
+                url="https://example.com/repo",
+                issues=issues,
+            )
+
+    def fake_export_issues_to_markdown_file(**kwargs):
+        captured["repo"] = kwargs["repo"]
+
+    monkeypatch.setattr(gh2md, "GithubAPI", FakeGithubAPI)
+    monkeypatch.setattr(gh2md, "get_environment_token", lambda: "token")
+    monkeypatch.setattr(gh2md, "export_issues_to_markdown_file", fake_export_issues_to_markdown_file)
+
+    test_args = [
+        "gh2md",
+        "owner/repo",
+        "output.md",
+        "--label-group",
+        "bug,v1.0",
+        "--label-group",
+        "help wanted",
+    ]
+    with mock.patch.object(sys, "argv", test_args):
+        gh2md.main()
+
+    assert [issue.number for issue in captured["repo"].issues] == [1, 2]
+
+
 def test_invalid_repo_produces_error():
     repo_name = "https://github.com/mattduck/gh2md"
     with tempfile.TemporaryDirectory() as tmpdir:

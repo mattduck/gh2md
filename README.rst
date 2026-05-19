@@ -47,11 +47,18 @@ Run export for GitHub Enterprise Server or custom GitHub instance:::
     export GITHUB_ACCESS_TOKEN=myAPItoken
     gh2md owner/repo-name output.md
 
+Run export for issues or pull requests matching label groups. Labels inside a
+group are ANDed, and multiple groups are ORed:::
+
+    gh2md owner/repo-name output.md --label-group "bug,help wanted"
+    gh2md owner/repo-name output.md --label-group "bug,v1.0" --label-group "bug,v2.0"
+
 Full help::
 
     usage: gh2md [-h] [--multiple-files] [-I] [--no-prs] [--no-closed-prs]
                 [--no-issues] [--no-closed-issues]
                 [--file-extension FILE_EXTENSION]
+                [--label-group LABEL[,LABEL...]]
                 repo output_path
 
     Export Github repository issues, pull requests and comments to markdown files:
@@ -92,6 +99,10 @@ Full help::
     --no-closed-issues    Don't include closed issues in the export.
     --file-extension FILE_EXTENSION
                             File extension for output files. Default is '.md'.
+    --label-group LABEL[,LABEL...]
+                            Only export issues or pull requests matching all
+                            labels in this comma-separated group. May be specified
+                            multiple times to match any group.
 
 
 Install
